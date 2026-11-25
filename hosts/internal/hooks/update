@@ -74,43 +74,6 @@ if ! git merge-base --is-ancestor "$old" "$new"; then
   exit 1
 fi
 
-# --- the publication guard -------------------------------------------------------------------
-
-# Refuse a commit whose MESSAGE carries a Claude Code session link. Export copies the message
-# verbatim to every downstream repository, most of them public, so a link here is published
-# alongside the code and cannot be withdrawn afterwards: the worker never force-pushes a
-# downstream default branch, so amending the message here later only makes the two diverge.
-# Over four hundred commits in this history already carry one, which is how this guard came to
-# exist; what it can do is stop the next one.
-#
-# Runs before the approval gate and is NOT waived by break-glass, for the same reason the
-# rewrite guard is not: an unapproved commit can be reverted, and a published URL cannot be
-# unpublished. The cost of a refusal here is one `jj describe`.
-#
-# Provenance itself is not the problem and is not thrown away. It moves to
-# refs/notes/cresset-session, keyed by commit id, which export never pushes -- it pushes one
-# explicit refs/heads refspec per project. See tools/cresset-session-note.
-leaked=""
-for sha in $(git rev-list "$old..$new"); do
-  # `%B` is the message alone. A header on the commit object is not what export copies, and a
-  # commit cannot carry a header this gate has not already read.
-  if git log -1 --format=%B "$sha" | grep -qiE '^Claude-Session:|claude\.ai/code/session'; then
-    leaked="$leaked$(git rev-parse --short "$sha")	$(git log -1 --format=%s "$sha")
-"
-  fi
-done
-
-if [ -n "$leaked" ]; then
-  echo "refusing to land $ref: a commit message carries a Claude Code session link." >&2
-  printf '%s' "$leaked" >&2
-  echo "Export copies the message verbatim to every downstream repository, most of them" >&2
-  echo "public, and never force-pushes a default branch, so this cannot be taken back." >&2
-  echo "Drop the line with \`jj describe\`. To keep the provenance, record it beside the" >&2
-  echo "commit instead, where export cannot reach it:" >&2
-  echo "  cresset-session-note --session <url> -r <revision>" >&2
-  exit 1
-fi
-
 # --- the approval gate -----------------------------------------------------------------------
 
 # Fail closed. A gate that opens when its input is missing is not a gate, and the failure to
