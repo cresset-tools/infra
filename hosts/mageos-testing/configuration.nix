@@ -3,15 +3,7 @@
 {
   imports = [ ./testing.nix ./demo-runner.nix  ./preview.nix ];
 
-  # Hybrid GRUB: i386-pc into the BIOS boot partition (disko sets
-  # grub.devices from the EF02 partition) and x86_64-efi on the ESP at the
-  # removable path, so the box boots with CSM on or off. UEFI is what exposes
-  # the AMD fTPM to the OS. No NVRAM entry: Hetzner owns the firmware.
-  boot.loader.grub = {
-    enable = true;
-    efiSupport = true;
-    efiInstallAsRemovable = true;
-  };
+  boot.loader.grub.enable = true;
   boot.initrd.availableKernelModules = [
     "virtio_pci"
     "virtio_scsi"
