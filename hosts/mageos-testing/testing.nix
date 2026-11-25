@@ -1,11 +1,10 @@
 { config, pkgs, lib, ... }:
 
 # Mage-OS integration-testing worker: runs the full mageos-magento2 suite
-# against every new master commit with magento-parallel-tests, diagnoses
+# against every new master commit (parallel harness from
+# cresset-tools/mageos-magento2 branch `mageos-testing`), diagnoses
 # failures through the retry ladder, publishes static HTML reports, and
-# keeps a git history of per-test baselines. The checkout is the
-# cresset-tools/mageos-magento2 branch `mageos-testing`: upstream plus the
-# framework fixes and the fix-credit bisect script.
+# keeps a git history of per-test baselines.
 #
 # Manual provisioning steps after first deploy:
 #   1. journalctl -u mageos-testing-setup — copy the printed deploy key,
@@ -18,18 +17,15 @@ let
   stateDir = "/srv/mageos-testing";
   domain = "mageos-tests.cresset.tools";
   workers = 10;
-  # bougie's MariaDB state (data, tenant ledger, socket); see the tmpfs
-  # mount below.
-  mariadbState = "${stateDir}/.local/share/bougie/state/services/mariadb";
 
   # bougie's musl release build is fully static and runs on NixOS as-is
   # (same pattern as hosts/demo).
   bougie = pkgs.stdenv.mkDerivation rec {
     pname = "bougie";
-    version = "0.58.0";
+    version = "0.56.0";
     src = pkgs.fetchurl {
       url = "https://github.com/cresset-tools/bougie/releases/download/bougie-v${version}/bougie-x86_64-unknown-linux-musl.tar.gz";
-      hash = "sha256:0s2h6l6h3gq5bzn4cpa8phm0kw76ybrxdvbyp3f629a03nrj724m";
+      hash = "sha256:0mz65scvjpi57shgg7gfxbppd3n45rr2jwaisrp3y959ba1zki69";
     };
     sourceRoot = ".";
     dontBuild = true;
@@ -37,50 +33,6 @@ let
       install -Dm755 $(find . -name bougie -type f | head -1) $out/bin/bougie
     '';
   };
-
-  # The test runner. PHP, so the source is all there is; it runs under
-  # bougie's PHP from the checkout. Published from the cresset monorepo
-  # (products/mage/tools/magento-parallel-tests).
-  parallelTests = pkgs.fetchFromGitHub {
-    owner = "cresset-tools";
-    repo = "magento-parallel-tests";
-    rev = "e997d3a08dbeb7fe9bbcc8bb9c5876f1d5c0cf34";
-    hash = "sha256-3XbZxQU8TmkJJHRaSmIvO4rp3nGz1UmcXIJ4nbCLNlA=";
-  };
-
-  # magecommand's `db status` tells parallel-tests whether the template
-  # still matches the code, so a commit that leaves the database alone
-  # keeps it. Static musl build, like bougie.
-  magecommand = pkgs.stdenv.mkDerivation rec {
-    pname = "magecommand";
-    version = "0.31.0";
-    src = pkgs.fetchurl {
-      url = "https://github.com/cresset-tools/magequery/releases/download/magequery-v${version}/magequery-x86_64-unknown-linux-musl.tar.gz";
-      hash = "sha256-DFTF+0YmLBAMZ8MuVxjQ2FXb7m+I0Ut4i5+XbeKjJ+g=";
-    };
-    sourceRoot = ".";
-    dontBuild = true;
-    installPhase = ''
-      install -Dm755 $(find . -name magecommand -type f | head -1) $out/bin/magecommand
-    '';
-  };
-
-  # dev/tests/integration/etc/parallel-tests.php. Services come from
-  # `bougie run`; this adds the run settings.
-  parallelTestsConfig = pkgs.writeText "parallel-tests.php" ''
-    <?php
-    return [
-        'workers' => ${toString workers},
-        // Magento's own suite as well as app/code/*/*/Test/Integration.
-        'jobs' => ['core' => true],
-        'magecommand' => '${magecommand}/bin/magecommand',
-        'report' => [
-            'title' => 'mage-os/mageos-magento2',
-            'branch' => 'main',
-            'repository' => 'https://github.com/mage-os/mageos-magento2',
-        ],
-    ];
-  '';
 
   runnerPath = with pkgs; [
     bougie
@@ -106,6 +58,7 @@ let
 
     DIR=${stateDir}/mageos-master
     STATE=${stateDir}
+    WORKERS=${toString workers}
     export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/fork-deploy -o IdentitiesOnly=yes"
 
     mkdir -p "$STATE/logs"
@@ -165,32 +118,50 @@ let
     # Services may be down after an unattended reboot.
     bougie service up
 
-    # magento-parallel-tests installs the template when it is missing or
-    # stale (code that changes the database, per magecommand db status;
-    # tables gone after a reboot, since MariaDB is on tmpfs), points it at
-    # wherever the services listen now, and primes the slots. init --force
-    # every time: the reset --hard above restores the branch's own
-    # phpunit-parallel.xml. The branch carries the framework fixes, so no
-    # composer patches.
-    PT="php ${parallelTests}/bin/parallel-tests --project $DIR"
-    install -m 0644 ${parallelTestsConfig} dev/tests/integration/etc/parallel-tests.php
-    bougie run -- $PT init --force --no-patches
+    # Full re-template when anything schema- or dependency-shaped changed;
+    # otherwise the per-job resets keep reusing the existing template.
+    NEED_TEMPLATE=0
+    if [ -z "$LAST" ] || ! git merge-base --is-ancestor "$LAST" "$NEW" 2>/dev/null; then
+        NEED_TEMPLATE=1
+    elif git diff --name-only "$LAST".."$NEW" \
+        | grep -qE 'composer\.lock|db_schema|/Setup/|_files/Magento/|queue_topology|communication\.xml'; then
+        NEED_TEMPLATE=1
+    fi
 
-    echo "--- running suite ---"
-    # 1 means some jobs had failing tests, the normal outcome. 3 means the
-    # run itself broke (template install failed, jobs never ran); anything
-    # else above 1, that the runner died. Either way report what ran, then
-    # fail the unit and leave last-run-sha alone so the next run retries
-    # this commit.
-    SUITE_RC=0
-    bougie run -- $PT run || SUITE_RC=$?
-    echo "parallel-tests run exited $SUITE_RC"
+    cd "$DIR/dev/tests/integration"
+    # Sandboxes keep the MariaDB socket path in env.php, and bougie
+    # upgrades can move the socket (0.56 did), so re-template when it moved.
+    SOCK=$(bougie run -- sh -c 'echo $BOUGIE_SERVICE_MARIADB_SOCKET')
+    TEMPLATE_ENV=$(ls tmp/sandbox-0-*/etc/env.php 2>/dev/null | head -1)
+    if [ -n "$TEMPLATE_ENV" ] && ! grep -qF "'$SOCK'" "$TEMPLATE_ENV"; then
+        NEED_TEMPLATE=1
+    fi
+    if [ "$NEED_TEMPLATE" = 1 ]; then
+        echo "--- re-templating (schema/deps changed, socket moved, or first run) ---"
+        rm -rf tmp/sandbox-* "$DIR/generated/code" "$DIR/generated/metadata"
+        TENANT=$(cd "$DIR" && bougie run -- sh -c 'echo $BOUGIE_SERVICE_MARIADB_DATABASE')
+        {
+            echo "DROP DATABASE IF EXISTS \`$TENANT\`; CREATE DATABASE \`$TENANT\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci; GRANT ALL PRIVILEGES ON \`$TENANT\`.* TO '$TENANT'@'localhost';"
+            for t in $(seq 1 "$WORKERS"); do echo "DROP DATABASE IF EXISTS \`''${TENANT}_t$t\`;"; done
+        } | bougie service exec mariadb -- --user="$(id -un)" # OS user: admin via unix_socket
+        bougie run -- timeout 2700 php ../../../vendor/bin/phpunit -c phpunit-parallel.xml \
+            testsuite/Magento/Directory/Model/CurrencyConfigTest.php >/dev/null 2>&1 || true
+        TEMPLATE=$(ls -d tmp/sandbox-0-* | head -1)
+        [ -f "$TEMPLATE/etc/env.php" ] || { echo "FATAL: template install failed"; exit 2; }
+        bougie run -- php -r '$f="'"$TEMPLATE"'/etc/env.php"; $e=include $f; $e["downloadable_domains"]=["localhost","example.com","www.example.com"]; file_put_contents($f,"<?php\nreturn ".var_export($e,true).";\n");'
+        bougie run -- sh -c 'rabbitmq-plugins enable rabbitmq_management' || true
+        bougie run -- php bin/parallel-prime "$WORKERS"
+    fi
+
+    echo "--- running suite (-p $WORKERS) ---"
+    rm -f tmp/parallel-logs/*.junit.xml tmp/parallel-logs/diagnosis.json
+    bougie run -- php bin/parallel-modules -p "$WORKERS" || true
 
     echo "--- diagnosing failures ---"
-    bougie run -- $PT diagnose --slots 1,2 || echo "warning: diagnose exited $?"
+    bougie run -- php bin/diagnose-failures --slots 1,2 || true
 
     echo "--- generating report ---"
-    bougie run -- $PT report --sha "$NEW" \
+    bougie run -- php bin/generate-report --sha "$NEW" \
         --out "$STATE/reports" --baselines "$STATE/baseline"
 
     cd "$STATE/baseline"
@@ -198,30 +169,7 @@ let
     git -c user.name=mageos-testing -c user.email=testing@bougie.tools \
         commit -q -m "run $NEW" || true
 
-    if [ "$SUITE_RC" -gt 1 ]; then
-        echo "FATAL: parallel-tests run exited $SUITE_RC — the run is incomplete; see the report"
-        exit "$SUITE_RC"
-    fi
-
     echo "$NEW" > "$STATE/last-run-sha"
-
-    # Settle fix credits the report could only narrow to several commits:
-    # the branch's bin/bisect-fixes re-runs the fixed tests on commits in
-    # the range, in a worktree of its own, and records the first passing
-    # commit. Then re-render so the credits page shows it. Best effort
-    # and time-boxed; what doesn't fit waits for the next run.
-    echo "--- bisecting fix credits ---"
-    cd "$DIR/dev/tests/integration"
-    if bougie run -- php bin/bisect-fixes --baselines "$STATE/baseline" \
-        --worktree "$STATE/bisect" --upstream "$NEW" --budget 1800; then
-        bougie run -- $PT report --sha "$NEW" \
-            --out "$STATE/reports" --baselines "$STATE/baseline" --no-record
-        git -C "$STATE/baseline" add -A
-        git -C "$STATE/baseline" -c user.name=mageos-testing -c user.email=testing@bougie.tools \
-            commit -q -m "bisect fix credits after $NEW" || true
-    else
-        echo "warning: bisect-fixes failed"
-    fi
     echo "=== done $(date -Is) ==="
   '';
 in
@@ -272,22 +220,6 @@ in
     fi
   '';
 
-  # The integration suite is bound by MariaDB DDL: indexer and dimension
-  # tests rebuild tables, and every rebuild fsyncs a .frm and .ibd. On
-  # ext4 a full run took 41 min; with MariaDB on tmpfs, 26.5 min.
-  # Everything in it is test data the runner rebuilds: after a reboot
-  # bougie re-runs mariadb-install-db and re-provisions the tenant (its
-  # password is derived, so env.php stays valid), and parallel-tests sees
-  # the template's tables are gone and reinstalls it (~30 s, once).
-  # Mounted one level above the version dir so a MariaDB upgrade lands on
-  # tmpfs too.
-  # ~1 GB in use; the size is a ceiling, not a reservation.
-  fileSystems.${mariadbState} = {
-    device = "tmpfs";
-    fsType = "tmpfs";
-    options = [ "size=16G" "mode=0700" "nosuid" "nodev" ];
-  };
-
   programs.ssh.knownHosts.github = {
     hostNames = [ "github.com" ];
     publicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
@@ -306,8 +238,6 @@ in
     "d ${stateDir} 0755 ${user} ${user} -"
     "d ${stateDir}/reports 0755 ${user} ${user} -"
     "d ${stateDir}/logs 0750 ${user} ${user} -"
-    # Owner for the tmpfs root, which mounts as root.
-    "d ${mariadbState} 0700 ${user} ${user} -"
     # ProtectSystem=strict in the borg unit needs the stage dir pre-created
     "d /var/lib/borg-stage 0700 root root -"
   ];
