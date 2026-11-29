@@ -154,8 +154,16 @@ let
     fi
 
     echo "--- running suite (-p $WORKERS) ---"
-    rm -f tmp/parallel-logs/*.junit.xml tmp/parallel-logs/diagnosis.json
-    bougie run -- php bin/parallel-modules -p "$WORKERS" || true
+    # jobs.json too: a stale one would make the report list the previous
+    # run's jobs as failed if parallel-modules dies before writing its own.
+    rm -f tmp/parallel-logs/*.junit.xml tmp/parallel-logs/diagnosis.json tmp/parallel-logs/jobs.json
+    # Exit 1 means some modules had failing tests, which is the normal
+    # outcome. Anything else means the runner itself broke (bad setup, PHP
+    # fatal, killed): still report what ran, but fail the unit afterwards
+    # and leave last-run-sha alone so the next run retries this commit.
+    SUITE_RC=0
+    bougie run -- php bin/parallel-modules -p "$WORKERS" || SUITE_RC=$?
+    echo "parallel-modules exited $SUITE_RC"
 
     echo "--- diagnosing failures ---"
     bougie run -- php bin/diagnose-failures --slots 1,2 || true
@@ -168,6 +176,11 @@ let
     git add -A
     git -c user.name=mageos-testing -c user.email=testing@bougie.tools \
         commit -q -m "run $NEW" || true
+
+    if [ "$SUITE_RC" -gt 1 ]; then
+        echo "FATAL: parallel-modules exited $SUITE_RC — the run is incomplete; see the report"
+        exit "$SUITE_RC"
+    fi
 
     echo "$NEW" > "$STATE/last-run-sha"
     echo "=== done $(date -Is) ==="
