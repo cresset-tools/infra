@@ -194,6 +194,24 @@ let
     fi
 
     echo "$NEW" > "$STATE/last-run-sha"
+
+    # Settle fix credits the report could only narrow to several commits:
+    # bin/bisect-fixes re-runs the fixed tests on commits in the range, in
+    # a worktree of its own, and records the first passing commit. Then
+    # re-render so the credits page shows it. Best effort and time-boxed;
+    # what doesn't fit waits for the next run.
+    echo "--- bisecting fix credits ---"
+    cd "$DIR/dev/tests/integration"
+    if bougie run -- php bin/bisect-fixes --baselines "$STATE/baseline" \
+        --worktree "$STATE/bisect" --upstream "$NEW" --budget 1800; then
+        bougie run -- php bin/generate-report --sha "$NEW" \
+            --out "$STATE/reports" --baselines "$STATE/baseline" --no-record
+        git -C "$STATE/baseline" add -A
+        git -C "$STATE/baseline" -c user.name=mageos-testing -c user.email=testing@bougie.tools \
+            commit -q -m "bisect fix credits after $NEW" || true
+    else
+        echo "warning: bisect-fixes failed"
+    fi
     echo "=== done $(date -Is) ==="
   '';
 in
