@@ -22,10 +22,10 @@ let
   # (same pattern as hosts/demo).
   bougie = pkgs.stdenv.mkDerivation rec {
     pname = "bougie";
-    version = "0.56.0";
+    version = "0.58.0";
     src = pkgs.fetchurl {
       url = "https://github.com/cresset-tools/bougie/releases/download/bougie-v${version}/bougie-x86_64-unknown-linux-musl.tar.gz";
-      hash = "sha256:0mz65scvjpi57shgg7gfxbppd3n45rr2jwaisrp3y959ba1zki69";
+      hash = "sha256:0s2h6l6h3gq5bzn4cpa8phm0kw76ybrxdvbyp3f629a03nrj724m";
     };
     sourceRoot = ".";
     dontBuild = true;
