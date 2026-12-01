@@ -17,6 +17,9 @@ let
   stateDir = "/srv/mageos-testing";
   domain = "mageos-tests.cresset.tools";
   workers = 10;
+  # bougie's MariaDB state (data, tenant ledger, socket); see the tmpfs
+  # mount below.
+  mariadbState = "${stateDir}/.local/share/bougie/state/services/mariadb";
 
   # bougie's musl release build is fully static and runs on NixOS as-is
   # (same pattern as hosts/demo).
@@ -128,6 +131,15 @@ let
         NEED_TEMPLATE=1
     fi
 
+    # MariaDB lives on tmpfs, so after a reboot bougie has re-created an
+    # empty tenant database and the slot copies are gone.
+    TENANT=$(bougie run -- sh -c 'echo $BOUGIE_SERVICE_MARIADB_DATABASE')
+    TABLES=$(echo "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = '$TENANT';" \
+        | bougie service exec mariadb -- --user="$(id -un)" -N)
+    if [ "''${TABLES:-0}" -eq 0 ]; then
+        NEED_TEMPLATE=1
+    fi
+
     cd "$DIR/dev/tests/integration"
     # Sandboxes keep the MariaDB socket path in env.php, and bougie
     # upgrades can move the socket (0.56 did), so re-template when it moved.
@@ -137,9 +149,8 @@ let
         NEED_TEMPLATE=1
     fi
     if [ "$NEED_TEMPLATE" = 1 ]; then
-        echo "--- re-templating (schema/deps changed, socket moved, or first run) ---"
+        echo "--- re-templating (schema/deps changed, socket moved, empty database, or first run) ---"
         rm -rf tmp/sandbox-* "$DIR/generated/code" "$DIR/generated/metadata"
-        TENANT=$(cd "$DIR" && bougie run -- sh -c 'echo $BOUGIE_SERVICE_MARIADB_DATABASE')
         {
             echo "DROP DATABASE IF EXISTS \`$TENANT\`; CREATE DATABASE \`$TENANT\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci; GRANT ALL PRIVILEGES ON \`$TENANT\`.* TO '$TENANT'@'localhost';"
             for t in $(seq 1 "$WORKERS"); do echo "DROP DATABASE IF EXISTS \`''${TENANT}_t$t\`;"; done
@@ -233,6 +244,21 @@ in
     fi
   '';
 
+  # The integration suite is bound by MariaDB DDL: indexer and dimension
+  # tests rebuild tables, and every rebuild fsyncs a .frm and .ibd. On
+  # ext4 a full run took 41 min; with MariaDB on tmpfs, 26.5 min.
+  # Everything in it is test data the runner rebuilds: after a reboot
+  # bougie re-runs mariadb-install-db and re-provisions the tenant (its
+  # password is derived, so env.php stays valid), and the runner sees the
+  # empty database and re-templates (~15 min, once). Mounted one level
+  # above the version dir so a MariaDB upgrade lands on tmpfs too.
+  # ~1 GB in use; the size is a ceiling, not a reservation.
+  fileSystems.${mariadbState} = {
+    device = "tmpfs";
+    fsType = "tmpfs";
+    options = [ "size=16G" "mode=0700" "nosuid" "nodev" ];
+  };
+
   programs.ssh.knownHosts.github = {
     hostNames = [ "github.com" ];
     publicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
@@ -251,6 +277,8 @@ in
     "d ${stateDir} 0755 ${user} ${user} -"
     "d ${stateDir}/reports 0755 ${user} ${user} -"
     "d ${stateDir}/logs 0750 ${user} ${user} -"
+    # Owner for the tmpfs root, which mounts as root.
+    "d ${mariadbState} 0700 ${user} ${user} -"
     # ProtectSystem=strict in the borg unit needs the stage dir pre-created
     "d /var/lib/borg-stage 0700 root root -"
   ];
