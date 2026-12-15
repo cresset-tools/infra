@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Record which Claude Code session produced a commit, beside the commit rather than inside it.
+#
+# The obvious place is a `Claude-Session:` trailer in the message, and that is where it used to
+# go. It cannot stay there: export copies the message verbatim to every downstream repository,
+# most of them public, and the worker never force-pushes a downstream default branch, so a link
+# that lands here is published and cannot be withdrawn. hooks/update refuses one now.
+#
+# A git note is the same information one indirection away. Notes live under refs/notes/, export
+# pushes one explicit refs/heads refspec per project, and nothing else walks the ref namespace,
+# so a note reaches the canonical repository and stops there.
+#
+# The cost of the indirection: a note is keyed by COMMIT id, and jj rewrites commits as a matter
+# of course, so a note written before a rebase stays on the commit that no longer exists. Two
+# things follow. Run this when the commit is settled, which in practice means after the push
+# that lands it. And the note's body repeats the change id, so a note orphaned by a rewrite can
+# still be matched to the work it describes.
+set -euo pipefail
+
+ref=refs/notes/cresset-session
+remote=${CRESSET_REMOTE:-origin}
+session=""
+revset="@"
+push=no
+
+usage() {
+  cat >&2 <<'USAGE'
+usage: cresset-session-note --session <url> [-r <revset>] [--push]
+
+  --session <url>  The session this work came from, as claude.ai/code/session_<id>.
+  -r <revset>      Which commits to record it against. Default @.
+  --push           Send the notes ref to the canonical remote once it is written.
+USAGE
+  exit 2
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --session) session=${2:-}; shift 2 || usage ;;
+    -r | --revisions) revset=${2:-}; shift 2 || usage ;;
+    --push) push=yes; shift ;;
+    -h | --help) usage ;;
+    *) echo "unknown argument: $1" >&2; usage ;;
+  esac
+done
+
+[ -n "$session" ] || usage
+
+# One shape, so a reader of the notes ref can trust what it finds. A session id is opaque, so
+# this checks the frame around it and nothing about the id itself.
+case "$session" in
+  https://claude.ai/code/session_*) ;;
+  *) echo "a session reads as https://claude.ai/code/session_<id>, not: $session" >&2; exit 2 ;;
+esac
+
+# jj resolves the revset, git writes the note: the two halves of a colocated repository, each
+# doing what it is good at. `jj log` prints one line per commit, so a revset naming a stack
+# records the whole stack.
+jj log --no-graph -r "$revset" -T 'commit_id ++ " " ++ change_id ++ "\n"' |
+  while read -r commit change; do
+    [ -n "$commit" ] || continue
+
+    # Already recorded, so say nothing and change nothing. Re-running this after a push is the
+    # documented way to use it, and it should be safe to run twice.
+    if git notes --ref="$ref" show "$commit" 2>/dev/null | grep -qxF "session $session"; then
+      echo "already recorded: $(git rev-parse --short "$commit")"
+      continue
+    fi
+
+    # Append rather than replace. One commit can come from more than one session, and the
+    # second one does not make the first untrue.
+    git notes --ref="$ref" append -m "session $session
+change $change
+recorded $(date -u +%Y-%m-%dT%H:%M:%SZ)" "$commit"
+    echo "recorded $(git rev-parse --short "$commit") $change"
+  done
+
+if [ "$push" = yes ]; then
+  # Named in full. A notes ref is not covered by any default refspec, so it travels only when
+  # something asks for it, and that is the property this whole file rests on.
+  git push "$remote" "$ref:$ref"
+fi

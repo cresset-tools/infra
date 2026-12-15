@@ -720,6 +720,49 @@
           raised cleanup || { echo "FAIL: landing on main did not ask for a cleanup"; exit 1; }
           raised refresh || { echo "FAIL: landing on main did not wake the viewer"; exit 1; }
 
+          # 25. A commit whose message carries a session link is refused on main even when it
+          #     is approved. Export copies the message verbatim to every downstream repository,
+          #     most of them public, so this is about publication rather than about review, and
+          #     an approval says nothing about it.
+          clearSentinels
+          submit "a change that names its session" leak.txt leaked leak
+          jj describe -r 'review/leak' \
+            -m "$(printf 'a change that names its session\n\nClaude-Session: https://claude.ai/code/session_abc123')" >/dev/null
+          jj git push -b review/leak >/dev/null 2>&1
+          leakCommit=$(jj log -r 'review/leak' --no-graph -T 'commit_id')
+          echo "$(jj log -r 'review/leak' --no-graph -T 'change_id') $(pidof "$leakCommit")" > "$TMPDIR/approved"
+          jj bookmark set main -r 'review/leak' >/dev/null
+          jj git push -b main >/dev/null 2>leak.txt \
+            && { echo "FAIL: an approved commit naming its session landed"; exit 1; }
+          grep -q "session link" leak.txt || { echo "FAIL: the refusal did not say why"; cat leak.txt; exit 1; }
+
+          # 26. Break-glass does not waive it. It exists so unreviewed work can land in an
+          #     emergency, and unreviewed work can be reverted. A URL that has reached a public
+          #     repository cannot be withdrawn, so the two are not the same kind of risk.
+          touch "$TMPDIR/break-glass"
+          jj git push -b main >/dev/null 2>leak2.txt \
+            && { echo "FAIL: break-glass let a session link through"; exit 1; }
+          test -e "$TMPDIR/break-glass" || { echo "FAIL: break-glass was spent on a push it could not rescue"; exit 1; }
+          rm -f "$TMPDIR/break-glass"
+
+          # 27. The link is refused wherever it sits in the message. A trailer is the shape this
+          #     arrived in, not the part that publishes.
+          jj describe -r 'review/leak' \
+            -m "a change that mentions https://claude.ai/code/session_abc123 in passing" >/dev/null
+          jj git push -b review/leak >/dev/null 2>&1
+          leakCommit=$(jj log -r 'review/leak' --no-graph -T 'commit_id')
+          echo "$(jj log -r 'review/leak' --no-graph -T 'change_id') $(pidof "$leakCommit")" > "$TMPDIR/approved"
+          jj bookmark set main -r 'review/leak' >/dev/null
+          jj git push -b main >/dev/null 2>leak3.txt \
+            && { echo "FAIL: a session link in the body landed"; exit 1; }
+          grep -q "session link" leak3.txt || { echo "FAIL: the refusal did not say why"; cat leak3.txt; exit 1; }
+
+          # 28. And the guard is on main alone, like the approval gate: pushing the same commit
+          #     for review is how someone finds out, and the canonical repository is not
+          #     exported from any ref but main.
+          g rev-parse "refs/heads/review/leak" >/dev/null \
+            || { echo "FAIL: a review bookmark carrying a session link was refused"; exit 1; }
+
           echo "all canonical hook checks passed"
           touch $out
         '';
@@ -752,6 +795,16 @@
             # Exposed as a package, not only as part of the host, because the CLI half runs on
             # a developer's machine: `nix run <this flake>#cresset-review -- threads <id>`.
             cresset-review = import ./tools/cresset-review/package.nix { inherit pkgs; };
+          # Same reason, one layer simpler: it writes a git note on a developer's machine, so it
+          # is a script rather than a crate. `nix run <this flake>#cresset-session-note`.
+          cresset-session-note = pkgs.writeShellApplication {
+            name = "cresset-session-note";
+            runtimeInputs = [
+              pkgs.git
+              pkgs.jujutsu
+            ];
+            text = builtins.readFile ./tools/cresset-session-note;
+          };
         };
 
       apps.${system} = {
