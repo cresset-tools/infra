@@ -4,7 +4,7 @@
 # introspects share-creation tokens against (see below).
 #
 # It is essentially hosts/demo minus Magento and minus the mariadb/opensearch/
-# redis datastores: just postgres + the sconce API container + Caddy + sops.
+# redis datastores: just postgres + the sconce API container + nginx + sops.
 # The one net-new piece is SCONCE_INTROSPECT_SECRET — the bougie-relay's
 # `/oauth/introspect` calls into sconce are fail-closed unless sconce is told
 # this shared secret, so it is rendered into the sconce env alongside the
@@ -13,7 +13,7 @@
 # The sconce OCI image is the one cresset-tools/sconce publishes to GHCR on every
 # release (multi-arch, provenance-attested), pulled by the rolling `latest` tag
 # and run under rootful podman with --network=host, reaching postgres on
-# 127.0.0.1. Caddy terminates TLS and proxies to two copies of sconce (API :8080 and :8090).
+# 127.0.0.1. nginx terminates TLS and proxies to two copies of sconce (API :8080 and :8090).
 #
 # Deliberately NOT pinned here: this used to be a Nix build off a hand-written
 # `rev`/`hash` in ../../demo-images.nix, which `update-flake-lock` cannot see, so
@@ -50,7 +50,7 @@ let
     # URLs and the repo URLs `bougie login` writes into projects) plus the
     # dashboard UI on :8081 (`--ui-listen`). `SCONCE_UI_BASE_URL` (in
     # sconce-env) points the UI self-links + the device-flow verification URL
-    # at bougie.cloud. Both bind loopback-only; Caddy fans the two vhosts in.
+    # at bougie.cloud. Both bind loopback-only; nginx fans the two vhosts in.
     # (Overrides the image default `--base-url https://repo.bougie.tools`.)
     cmd = [
       "serve"
@@ -75,12 +75,10 @@ let
     # systemd never kills a copy that is still draining.
   };
 
-  # How often Caddy probes each copy's /healthz in the background. A copy that
-  # fails one probe (or does not answer within the timeout) gets no requests
-  # until a probe passes again. The rollout waits one interval after each copy
-  # is healthy again: restarting the next copy sooner can leave Caddy with
-  # both marked down.
-  healthInterval = 2;
+  # How long nginx leaves a copy alone after a failed connection. The rollout
+  # waits this out after each copy is healthy again: restarting the next copy
+  # sooner leaves nginx with both marked down, answering "no live upstreams".
+  failTimeout = 5;
 
   rolloutLog = "/var/log/sconce-rollout.log";
 
@@ -95,8 +93,8 @@ let
         systemctl restart "$unit"
         for _ in $(seq 1 120); do
           if curl -fsS -o /dev/null "http://127.0.0.1:$port/healthz"; then
-            echo "$unit is healthy; waiting for Caddy to use it again"
-            sleep ${toString (healthInterval + 1)}
+            echo "$unit is healthy; waiting for nginx to use it again"
+            sleep ${toString (failTimeout + 1)}
             continue 2
           fi
           sleep 1
@@ -122,25 +120,6 @@ let
 
   wirePorts = [ 8080 8090 ];
   uiPorts = [ 8081 8091 ];
-
-  # Caddy's proxy to both sconce copies on the given ports (see services.caddy).
-  # Active checks: every copy's /healthz is probed in the background, and a
-  # copy that fails or takes longer than health_timeout gets no requests until
-  # it passes again. Passive checks: a request that cannot connect (a copy
-  # mid-restart) marks that copy down for fail_duration, and lb_try_duration
-  # retries the request on the other copy. Caddy only retries a request that
-  # was never sent, so a POST is never sent twice.
-  sconceProxy = ports: ''
-    encode zstd gzip
-    reverse_proxy ${lib.concatMapStringsSep " " (p: "127.0.0.1:${toString p}") ports} {
-      lb_policy round_robin
-      lb_try_duration 5s
-      fail_duration 5s
-      health_uri /healthz
-      health_interval ${toString healthInterval}s
-      health_timeout 2s
-    }
-  '';
 in
 {
   imports = [
@@ -196,9 +175,6 @@ in
         22   # SSH
         80   # ACME HTTP-01 + HTTPS redirect
         443  # HTTPS
-      ];
-      allowedUDPPorts = [
-        443  # HTTP/3 (Caddy enables it by default)
       ];
       # 8080 (sconce API) and postgres stay loopback-only.
     };
@@ -311,10 +287,10 @@ in
   virtualisation.podman.enable = true;
   virtualisation.oci-containers = {
     backend = "podman";
-    # Two copies of the same image behind Caddy, so a release rolls out one at
+    # Two copies of the same image behind nginx, so a release rolls out one at
     # a time (`sconce-rollout`, below) without refusing a request: the copy
     # being replaced drains its requests in flight and closes its listener,
-    # and Caddy sends new connections to the other. Both run migrations on
+    # and nginx sends new connections to the other. Both run migrations on
     # start (advisory-locked), so the older release runs against the new
     # schema for a while; sconce's migrations/README.md says what that allows.
     # Only copy A runs the background worker.
@@ -330,7 +306,7 @@ in
 
   # Roll a sconce release out without downtime: restart each copy in turn
   # (pulling the new `latest`), waiting until it answers /healthz, and then
-  # until Caddy sends it traffic again, before touching the next. A oneshot
+  # until nginx sends it traffic again, before touching the next. A oneshot
   # unit, so it runs as root without its caller being root: the `deploy` user
   # below may start it and nothing else. Never started by boot or activation.
   systemd.services.sconce-rollout = {
@@ -379,69 +355,81 @@ in
     sconceRollout
   ];
 
-  # ---- Caddy: TLS termination + reverse proxy ----
-  # Caddy, not nginx, because open-source nginx has no background health
-  # checks: it only notices a bad copy when a real request fails. A copy that
-  # accepts connections and then hangs cost every request routed to it a 60 s
-  # proxy timeout before nginx retried the other copy, and nginx went back to
-  # the hung copy every few seconds. Caddy probes /healthz on its own and only
-  # sends requests to copies that answer.
-  #
-  # Caddy also manages the certificates itself (ACME HTTP-01/TLS-ALPN, state in
-  # /var/lib/caddy), redirects HTTP to HTTPS, and sets Host + X-Forwarded-* on
-  # proxied requests by default.
-  services.caddy = {
-    enable = true;
-    email = "jelle@pingiun.com";
+  # ---- nginx: TLS termination + reverse proxy ----
+  security.acme = {
+    acceptTerms = true;
+    defaults.email = "jelle@pingiun.com";
+  };
 
-    # The repo server, the Mage-OS trial, Modulargento and the console API all
-    # proxy here.
-    virtualHosts."bougierepo.com".extraConfig = ''
-      # Composer uploads can be large; sconce streams them into the CAS.
-      request_body {
-        max_size 256MB
-      }
-      # A human hitting the bare registry root gets the marketing landing;
-      # every real registry path (/{org}/{repo}/..., /api, /oauth, /dist, /p2)
-      # stays on sconce. The `/` matcher is exact, so it only catches the apex.
-      redir / https://bougie.cloud 302
-      ${sconceProxy wirePorts}
-    '';
+  services.nginx = {
+    enable = true;
+    recommendedOptimisation = true;
+    recommendedTlsSettings = true;
+    recommendedGzipSettings = true;
+    recommendedProxySettings = true; # Host + X-Forwarded-* to the upstream
+
+    # Both sconce copies. A copy that is restarting refuses connections; nginx
+    # then tries the other (proxy_next_upstream's default `error timeout`,
+    # which retries even a POST when it was never sent) and leaves the failed
+    # one alone for a few seconds.
+    upstreams.sconce-wire.servers = lib.genAttrs (map (p: "127.0.0.1:${toString p}") wirePorts)
+      (_: { max_fails = 1; fail_timeout = "${toString failTimeout}s"; });
+    upstreams.sconce-ui.servers = lib.genAttrs (map (p: "127.0.0.1:${toString p}") uiPorts)
+      (_: { max_fails = 1; fail_timeout = "${toString failTimeout}s"; });
+
+    # The Composer repo server. Composer uploads/dist can be large; sconce
+    # streams from the CAS, so give it generous body headroom.
+    virtualHosts."bougierepo.com" = {
+      enableACME = true;
+      forceSSL = true;
+      extraConfig = "client_max_body_size 256m;";
+      # A human hitting the bare registry root gets the marketing landing; every
+      # real registry path (/{org}/{repo}/…, /api, /oauth, /dist, /p2) stays on
+      # sconce — the exact-match `= /` only catches the apex.
+      locations."= /".return = "302 https://bougie.cloud";
+      locations."/".proxyPass = "http://sconce-wire";
+    };
 
     # Mage-OS trial: a sconce repository served at this domain's root (sconce's
     # custom domains; `sconce repo-domain` maps the hostname to the repo), with
     # anonymous access, mirroring repo.mage-os.org so installs can be compared
     # before the real domain moves. Read-only: sconce serves only the Composer
-    # read routes on a custom domain. Caddy passes the Host header through,
-    # which the mapping keys on.
-    virtualHosts."mageos.bougierepo.com".extraConfig = sconceProxy wirePorts;
+    # read routes on a custom domain, so no upload headroom is needed. Proxy
+    # settings above pass the Host header through, which the mapping keys on.
+    virtualHosts."mageos.bougierepo.com" = {
+      enableACME = true;
+      forceSSL = true;
+      locations."/".proxyPass = "http://sconce-wire";
+    };
 
     # Modulargento's Composer repository: the sconce repository
     # modulargento/releases, served at this domain's root like the Mage-OS
     # trial above. It took over from the static satis output on the origin
     # host; the earlier releases were mirrored with their exact bytes and
     # paths, so existing lock files keep installing.
-    virtualHosts."modulargento.cresset.tools".extraConfig = sconceProxy wirePorts;
+    virtualHosts."modulargento.cresset.tools" = {
+      enableACME = true;
+      forceSSL = true;
+      locations."/".proxyPass = "http://sconce-wire";
+    };
 
     # Apex bougie.cloud = the marketing landing (static, served from ./landing).
-    virtualHosts."bougie.cloud".extraConfig = ''
-      encode zstd gzip
-      root * ${./landing}
-      file_server
-    '';
+    virtualHosts."bougie.cloud" = {
+      enableACME = true;
+      forceSSL = true;
+      root = ./landing;
+    };
 
     # The console (app.bougie.cloud): OAuth API (device, device/token,
-    # introspect: what `bougie login` and the relay call) on the wire server;
-    # the device-approval page, dashboard, login, and assets on the UI
-    # listener. Same sconce processes, different listeners.
-    virtualHosts."app.bougie.cloud".extraConfig = ''
-      handle /oauth/* {
-        ${sconceProxy wirePorts}
-      }
-      handle {
-        ${sconceProxy uiPorts}
-      }
-    '';
+    # introspect — what `bougie login` + the relay hit) on the wire server
+    # :8080; the device-approval page, dashboard, login, and assets on the UI
+    # :8081. Same sconce process, different listeners.
+    virtualHosts."app.bougie.cloud" = {
+      enableACME = true;
+      forceSSL = true;
+      locations."/oauth/".proxyPass = "http://sconce-wire";
+      locations."/".proxyPass = "http://sconce-ui";
+    };
   };
 
   # ---- Unattended upgrades (offset from demo's Sun 05:00) ----
