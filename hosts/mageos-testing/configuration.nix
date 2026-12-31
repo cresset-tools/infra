@@ -1,7 +1,7 @@
 { lib, ... }:
 
 {
-  imports = [ ./testing.nix ./demo-runner.nix  ./preview.nix ];
+  imports = [ ./testing.nix ./demo-runner.nix ./preview.nix ./backup-receive.nix ];
 
   # Hybrid GRUB: i386-pc into the BIOS boot partition (disko sets
   # grub.devices from the EF02 partition) and x86_64-efi on the ESP at the
