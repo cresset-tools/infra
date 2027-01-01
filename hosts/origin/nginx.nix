@@ -5,6 +5,7 @@
 #   releases.bougie.tools  → /srv/releases/               (bougie binary mirror)
 #   bougie.tools           → /srv/site/ (VitePress docs site)  (+ install.sh / install.ps1 redirects)
 #   cresset.tools          → ./cresset (homepage)     (umbrella brand)
+#   modulargento.cresset.tools → /srv/modulargento/          (Composer repo)
 #   www.{bougie,cresset}.tools → 301 → apex                (globalRedirect)
 #
 # /srv/index/ is a flat directory written by the publish pipeline
@@ -375,6 +376,51 @@
       locations."/" = {
         extraConfig = ''
           try_files $uri $uri/ =404;
+          add_header Cache-Control "public, max-age=300, must-revalidate" always;
+          add_header X-Content-Type-Options nosniff always;
+        '';
+      };
+
+      locations."~ /\\." = {
+        extraConfig = "deny all;";
+      };
+    };
+
+    # modulargento.cresset.tools — Composer package repository for the
+    # modulargento fork. Static file host: satis-generated packages.json
+    # plus zip archives under /packages/. Published by rsync from CI or
+    # manually as the `deploy` user into /srv/modulargento/.
+    virtualHosts."modulargento.cresset.tools" = {
+      enableACME = true;
+      forceSSL = true;
+
+      root = "/srv/modulargento";
+
+      extraConfig = ''
+        charset utf-8;
+        autoindex off;
+        add_header X-Content-Type-Options nosniff always;
+        add_header Cache-Control "public, max-age=300, must-revalidate" always;
+      '';
+
+      locations."/" = {
+        extraConfig = ''
+          try_files $uri $uri/ =404;
+          add_header Cache-Control "public, max-age=300, must-revalidate" always;
+          add_header X-Content-Type-Options nosniff always;
+        '';
+      };
+
+      # The dist zips live at version-stable URLs (…/module-foo-3.0.0.zip), but
+      # the modulargento release republishes the SAME lockstep version (3.0.0)
+      # with new content on every rebuild — so the bytes at a given URL are NOT
+      # immutable (unlike the mage-os mirror, where a release version is final).
+      # Marking them immutable lets any HTTP cache (plain Composer, a proxy, a
+      # browser) serve a stale zip forever after a republish. Use a short TTL +
+      # must-revalidate so caches revalidate against the etag/last-modified
+      # nginx already emits (cheap 304s when unchanged, fresh bytes when not).
+      locations."/packages/" = {
+        extraConfig = ''
           add_header Cache-Control "public, max-age=300, must-revalidate" always;
           add_header X-Content-Type-Options nosniff always;
         '';
